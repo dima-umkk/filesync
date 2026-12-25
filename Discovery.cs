@@ -163,7 +163,48 @@ public sealed class Discovery : IDisposable
         }
     }
 
-    private IPEndPoint[] Endpoints => [new IPEndPoint(IPAddress.Broadcast, _udpPort)];
+    /// <summary>Куда слать DISCOVER: limited-broadcast плюс направленный
+    /// бродкаст на свою подсеть каждого интерфейса. Один limited-broadcast не
+    /// доходит до машин в другом сегменте/VLAN, а при нескольких ПК это
+    /// обычная ситуация.</summary>
+    private IPEndPoint[] Endpoints => BuildEndpoints(_udpPort);
+
+    public static IPEndPoint[] BuildEndpoints(int port)
+    {
+        var result = new List<IPEndPoint> { new(IPAddress.Broadcast, port) };
+
+        try
+        {
+            foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                if (nic.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+
+                foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                    var directed = DirectedBroadcast(ua.Address, ua.IPv4Mask);
+                    if (directed is not null) result.Add(new IPEndPoint(directed, port));
+                }
+            }
+        }
+        catch { /* интерфейсы не перечислились — остаётся limited-broadcast */ }
+
+        return result.Distinct().ToArray();
+    }
+
+    /// <summary>Адрес направленного бродкаста подсети: IP | ~маска.</summary>
+    public static IPAddress? DirectedBroadcast(IPAddress ip, IPAddress? mask)
+    {
+        if (ip.GetAddressBytes().Length != 4) return null;
+        if (mask is null || mask.GetAddressBytes().Length != 4) return null;  // маски нет — адрес подсети выдумывать нельзя
+
+        byte[] a = ip.GetAddressBytes(), m = mask.GetAddressBytes(), r = new byte[4];
+        for (int i = 0; i < 4; i++) r[i] = (byte)(a[i] | (byte)~m[i]);
+
+        var candidate = new IPAddress(r);
+        return candidate.Equals(ip) ? null : candidate;   // /32 — бродкаста нет
+    }
 
     /// <summary>Пакет обнаружения, который мы рассылаем в сеть.</summary>
     public DiscoveryMessage BuildBroadcastMessage()

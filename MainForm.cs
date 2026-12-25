@@ -32,6 +32,7 @@ public sealed class MainForm : Form
     private bool _exiting;
 
     private readonly string _settingsFile;
+    private string _machineId = "";
     private readonly string _baselineFile;
 
     public MainForm()
@@ -53,9 +54,17 @@ public sealed class MainForm : Form
         _baselineFile = Path.Combine(settingsDir, "baselines.json");
 
         var folders = LoadFolders();               // список папок с ID из настроек
-        _engine = new SyncEngine(Environment.MachineName, Environment.MachineName, TcpPort, folders, _baselineFile);
+
+        // ID машины — бессмертный GUID, а не имя компьютера. Имена в сети
+        // повторяются (два «ПК-домашний» перестают видеть друг друга: пакет
+        // соседа с тем же ID трактуется как «я сам»), а переименование машины
+        // ломало бы всю историю синка. Имя остаётся только для отображения.
+        _machineId = LoadOrCreateMachineId(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FileSync"));
+
+        _engine = new SyncEngine(_machineId, Environment.MachineName, TcpPort, folders, _baselineFile);
         _discovery = new Discovery(
-            Environment.MachineName, Environment.MachineName, TcpPort,
+            _machineId, Environment.MachineName, TcpPort,
             folders.Select(f => new FolderInfo(f.Id, f.Name)).ToArray());
 
         // Своя иконка окна: нарисованная «папка», а не дефолтная.
@@ -100,11 +109,20 @@ public sealed class MainForm : Form
                "входящие UDP 41230 и TCP 41231, либо проверьте, не совпадают ли " +
                "имена компьютеров на двух машинах.", LogKind.Info);
 
-        // Автообновление: каждые 30 секунд синхронизируемся со всеми пирами.
-        _autoSyncTimer = new System.Windows.Forms.Timer { Interval = 30_000 };
-        _autoSyncTimer.Tick += async (_, _) => await SyncAllPeersAsync();
+        // Автообновление: каждые ~30 секунд синхронизируемся со всеми пирами.
+        // Разброс в несколько секунд нужен, чтобы две машины не стартовали синк
+        // одновременно: встречные соединения по одной паре «папка|пир» тогда
+        // мешают друг другу (один из них отбивается гейтом).
+        _autoSyncTimer = new System.Windows.Forms.Timer { Interval = NextSyncDelayMs() };
+        _autoSyncTimer.Tick += async (_, _) =>
+        {
+            _autoSyncTimer.Interval = NextSyncDelayMs();
+            await SyncAllPeersAsync();
+        };
         _autoSyncTimer.Start();
     }
+
+    private static int NextSyncDelayMs() => 30_000 + Random.Shared.Next(0, 7_000);
 
     private void BuildUi()
     {
@@ -520,6 +538,25 @@ public sealed class MainForm : Form
     }
 
     // ---------- настройки ----------
+
+    private static string LoadOrCreateMachineId(string settingsDir)
+    {
+        string file = Path.Combine(settingsDir, "machineid.txt");
+        try
+        {
+            if (File.Exists(file))
+            {
+                string existing = File.ReadAllText(file).Trim();
+                if (existing.Length > 0) return existing;
+            }
+
+            Directory.CreateDirectory(settingsDir);
+            string fresh = Guid.NewGuid().ToString("N");
+            File.WriteAllText(file, fresh);
+            return fresh;
+        }
+        catch { return Guid.NewGuid().ToString("N"); }
+    }
 
     private SyncFolder[] LoadFolders()
     {

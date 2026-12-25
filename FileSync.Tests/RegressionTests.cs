@@ -209,7 +209,9 @@ public sealed class RegressionTests : IDisposable
     }
 
     /// <summary>Одновременный синк в обе стороны: два соединения с одним пиром
-    /// не должны попортить друг другу файлы.</summary>
+    /// не должны попортить друг другу файлы. Теперь лишнее входящее соединение
+    /// отбивается гейтом пары «папка|пир» (тот же обмен делает наша исходящая
+    /// сторона), поэтому взаимная попытка расходится со второго круга.</summary>
     [Fact]
     public async Task SimultaneousSyncBothDirectionsKeepsFilesIntact()
     {
@@ -219,6 +221,14 @@ public sealed class RegressionTests : IDisposable
         File.WriteAllText(Path.Combine(_dirB, "fromB.txt"), "привет от B");
 
         await Task.WhenAll(a.SyncWithPeerAsync(PeerOf(b)), b.SyncWithPeerAsync(PeerOf(a)));
+        await WaitForFileAsync(Path.Combine(_dirB, "fromA.txt"), 3000);
+        await WaitForFileAsync(Path.Combine(_dirA, "fromB.txt"), 3000);
+
+        if (!File.Exists(Path.Combine(_dirB, "fromA.txt")) || !File.Exists(Path.Combine(_dirA, "fromB.txt")))
+        {
+            await Sync(a, PeerOf(b));   // второй круг: взаимный обмен уступил друг другу
+        }
+
         await WaitForFileAsync(Path.Combine(_dirB, "fromA.txt"));
         await WaitForFileAsync(Path.Combine(_dirA, "fromB.txt"));
 
@@ -371,5 +381,80 @@ public sealed class RegressionTests : IDisposable
         await Task.Delay(300);
         Assert.True(File.Exists(Path.Combine(_dirB, "one.txt")),
             "Без истории удаление не должно уходить соседу.");
+    }
+
+    /// <summary>Часы машины B спешат на два часа, но содержимое её копии не
+    /// менялось. Правка машины A не должна быть затёрта «более свежей по часам»
+    /// копией: решение выносится по общему снимку, а не по датам.</summary>
+    [Fact]
+    public async Task SkewedClockDoesNotOverwriteRealEdit()
+    {
+        var a = MakeEngine("machineA", 41948, _dirA);
+        var b = MakeEngine("machineB", 41949, _dirB);
+        var src = Path.Combine(_dirA, "clock.txt");
+        File.WriteAllText(src, "исходник");
+
+        await Sync(a, PeerOf(b));
+        await WaitForFileAsync(Path.Combine(_dirB, "clock.txt"));
+
+        File.WriteAllText(src, "правка на A");                       // реальная правка
+        File.SetLastWriteTimeUtc(Path.Combine(_dirB, "clock.txt"),     // копия B «новее» по часам
+            DateTime.UtcNow.AddHours(2));
+
+        await Sync(a, PeerOf(b));
+        await Task.Delay(300);
+
+        Assert.Equal("правка на A", ReadTextRobust(Path.Combine(_dirB, "clock.txt")));
+        Assert.Equal("правка на A", File.ReadAllText(src));
+    }
+
+    /// <summary>Три машины. B удалил файл, а A в этот момент была офлайн и
+    /// остались её копия. Удаление сходится за два круга: сначала команды
+    /// расходятся, затем лишние копии добираются. Теряется лишний круг,
+    /// но файлы не воскрешаются навсегда.</summary>
+    [Fact]
+    public async Task DeletionConvergesAcrossThreeMachines()
+    {
+        string dirC = Path.Combine(_root, "machineC");
+        Directory.CreateDirectory(dirC);
+
+        var a = MakeEngine("machineA", 41945, _dirA);
+        var b = MakeEngine("machineB", 41946, _dirB);
+        var c = MakeEngine("machineC", 41947, dirC);
+
+        File.WriteAllText(Path.Combine(_dirA, "shared.txt"), "общее");
+        await Sync(a, PeerOf(b)); await Sync(a, PeerOf(c)); await Sync(b, PeerOf(c));
+        await WaitForFileAsync(Path.Combine(_dirB, "shared.txt"));
+        await WaitForFileAsync(Path.Combine(dirC, "shared.txt"));
+
+        File.Delete(Path.Combine(_dirB, "shared.txt"));   // удалили на B, A и C — офлайн
+
+        await Sync(a, PeerOf(b));    // A «возвращает» файл на B, B команды удаляет у A
+        await Sync(a, PeerOf(c));
+        await Sync(b, PeerOf(c));
+
+        await Sync(a, PeerOf(b));    // второй круг: удаление расходится по всем
+        await Sync(a, PeerOf(c));
+        await Sync(b, PeerOf(c));
+        await Task.Delay(400);
+
+        Assert.False(File.Exists(Path.Combine(_dirA, "shared.txt")), "файл остался на A");
+        Assert.False(File.Exists(Path.Combine(_dirB, "shared.txt")), "файл вернулся на B");
+        Assert.False(File.Exists(dirC + Path.DirectorySeparatorChar + "shared.txt"), "файл остался на C");
+    }
+
+    /// <summary>Адрес направленного бродкаста своей подсети: limited-broadcast
+    /// не проходит роутер между сегментами, поэтому шлём ещё и на .255.</summary>
+    [Fact]
+    public void DirectedBroadcastAddressIsComputed()
+    {
+        Assert.Equal(IPAddress.Parse("192.168.1.255"),
+            Discovery.DirectedBroadcast(IPAddress.Parse("192.168.1.44"), IPAddress.Parse("255.255.255.0")));
+        Assert.Equal(IPAddress.Parse("10.10.5.255"),
+            Discovery.DirectedBroadcast(IPAddress.Parse("10.10.5.7"), IPAddress.Parse("255.255.255.0")));
+        Assert.Null(Discovery.DirectedBroadcast(IPAddress.Parse("10.0.0.5"), IPAddress.Parse("255.255.255.255")));
+        Assert.Null(Discovery.DirectedBroadcast(IPAddress.Parse("10.0.0.5"), null));
+
+        Assert.Contains(new IPEndPoint(IPAddress.Broadcast, 41230), Discovery.BuildEndpoints(41230));
     }
 }

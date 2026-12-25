@@ -129,6 +129,8 @@ public sealed class SyncEngine : IDisposable
         using (client)
         using (Stream stream = client.GetStream())
         {
+            string gateKey = "";
+            bool gateHeld = false;
             try
             {
                 var remoteHello = await Framing.ReadJsonAsync<Hello>(stream, _cts.Token).ConfigureAwait(false);
@@ -141,6 +143,18 @@ public sealed class SyncEngine : IDisposable
                     return;
                 }
 
+                // Тот же гейт «папка|пир», что и у исходящего синка. Если мы сами
+                // сейчас синхронизируемся с этим пиром, его входящее соединение
+                // избыточно: тот же обмен уже делает наша исходящая сторона.
+                // При N машинах взаимные подключения — норма, а не редкость.
+                gateKey = folder.Id + "|" + remoteHello.MachineId;
+                if (!await TryEnterPeerGateAsync(gateKey, ResponderGateWaitMs).ConfigureAwait(false))
+                {
+                    Log?.Invoke($"С «{remoteHello.MachineName}» уже идёт наш синк папки «{folder.Name}» — отбиваю входящее соединение.");
+                    return;
+                }
+                gateHeld = true;
+
                 // Скан делаем один раз: тот же снимок уходит пиру в HELLO и
                 // участвует в нашем плане, иначе план пира считается по одному
                 // состоянию папки, а наш — по другому.
@@ -151,7 +165,7 @@ public sealed class SyncEngine : IDisposable
                 await Framing.WriteJsonAsync(stream,
                     new Hello(MachineId, MachineName, folder.Id, folder.Name, scan.Files.ToArray()), _cts.Token).ConfigureAwait(false);
 
-                await SyncAsync(stream, remoteHello, remoteHello.MachineId, folder, scan).ConfigureAwait(false);
+                await SyncWithDeadlineAsync(client, stream, remoteHello, remoteHello.MachineId, folder, scan).ConfigureAwait(false);
             }
             catch (SyncStreamException ex)
             {
@@ -166,6 +180,10 @@ public sealed class SyncEngine : IDisposable
             catch (Exception ex)
             {
                 Log?.Invoke($"Ошибка при обслуживании входящего соединения: {ex.Message}");
+            }
+            finally
+            {
+                if (gateHeld && _peerGates.TryGetValue(gateKey, out var gate)) gate.Release();
             }
         }
     }
@@ -212,7 +230,7 @@ public sealed class SyncEngine : IDisposable
                             continue;
                         }
 
-                        await SyncAsync(stream, remoteHello, peer.MachineId, folder, scan).ConfigureAwait(false);
+                        await SyncWithDeadlineAsync(client, stream, remoteHello, peer.MachineId, folder, scan).ConfigureAwait(false);
                         Log?.Invoke($"Папка «{folder.Name}» синхронизирована с {peer.MachineName}.");
                     }
                     finally
@@ -234,7 +252,27 @@ public sealed class SyncEngine : IDisposable
     }
 
     private const int InitiatorGateWaitMs = 5_000;
-    private const int ResponderGateWaitMs = 20_000;
+    private const int ResponderGateWaitMs = 3_000;
+
+    /// <summary>Максимум на один синк одной папки. Зависший на уровне протокола
+    /// пир не должен держать гейт пары бесконечно: по таймауту соединение
+    /// закрывается, и на следующем круге всё пройдёт заново.</summary>
+    public TimeSpan SyncTimeout { get; set; } = TimeSpan.FromMinutes(5);
+
+    private async Task SyncWithDeadlineAsync(TcpClient client, Stream stream, Hello remoteHello,
+        string peerId, SyncFolder folder, ScanResult scan)
+    {
+        var work = SyncAsync(stream, remoteHello, peerId, folder, scan);
+        var timer = Task.Delay(SyncTimeout, _cts.Token);
+
+        if (await Task.WhenAny(work, timer).ConfigureAwait(false) != work)
+        {
+            Log?.Invoke($"Синк папки «{folder.Name}» не уложился в {SyncTimeout.TotalSeconds:0} с — закрываю соединение.");
+            try { client.Close(); } catch { /* уже закрыт */ }
+        }
+
+        await work.ConfigureAwait(false);
+    }
 
     private async Task<bool> TryEnterPeerGateAsync(string key, int waitMs)
     {
@@ -258,19 +296,42 @@ public sealed class SyncEngine : IDisposable
         var renameTargets = renames.Select(r => r.To).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var renameSources = renames.Select(r => r.From).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // Что мы отправляем: уникальные нам файлы (кроме новых имён после
-        // переименования — пир получит их командой Rename) + файлы новее.
+        // Что мы отправляем. Ориентир — не часы машин, а снимок общего
+        // предыдущего состояния: отправляет тот, у кого содержимое отличается
+        // от снимка, а у соседа — совпадает с ним. Иначе машина с спешащими
+        // часами, которая вообще ничего не меняла, выигрывала бы гонку и
+        // затирала чужие правки (при N машинах такие часы неизбежны).
+        var baselineByPath = baseline.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
         var toSend = new List<string>();
         foreach (FileEntry local in localFiles)
         {
-            if (renameTargets.Contains(local.Path)) continue;
+            if (renameTargets.Contains(local.Path)) continue;   // новое имя — его пришлёт Rename
+
             if (!remoteByPath.TryGetValue(local.Path, out var remote))
+            {
                 toSend.Add(local.Path);
-            else if (local.LastWriteUtc > remote.LastWriteUtc.AddSeconds(1)
-                     // Одинаковое содержимое при разных датах (расхождение часов
-                     // машин или файл записали заново без изменений) отправлять
-                     // нечего — иначе файл вечно скакал бы между машинами.
-                     && !(local.Hash.Length > 0 && local.Hash == remote.Hash))
+                continue;
+            }
+
+            if (local.Hash.Length > 0 && local.Hash == remote.Hash) continue;   // одно содержимое — слать нечего
+
+            if (baselineByPath.TryGetValue(local.Path, out var was) && was.Hash.Length > 0)
+            {
+                bool localChanged = local.Hash.Length > 0 && local.Hash != was.Hash;
+                bool remoteChanged = remote.Hash.Length > 0 && remote.Hash != was.Hash;
+
+                if (localChanged && !remoteChanged)
+                    toSend.Add(local.Path);                     // меняли только мы — правки соседа нет
+                else if (localChanged && remoteChanged
+                         && local.LastWriteUtc > remote.LastWriteUtc.AddSeconds(1))
+                    toSend.Add(local.Path);                     // правки с обеих сторон — побеждает свежайший
+                // если мы не меняли файл — не шлём, даже когда наши часы спешат
+                continue;
+            }
+
+            // Общей истории по этому пути нет (файл появился недавно):
+            // остаётся прежнее правило по датам.
+            if (local.LastWriteUtc > remote.LastWriteUtc.AddSeconds(1))
                 toSend.Add(local.Path);
         }
 
@@ -882,10 +943,24 @@ public sealed class SyncEngine : IDisposable
         }
     }
 
+    /// <summary>Сколько синков идёт прямо сейчас (пиры синхронизируются
+    /// параллельно, поэтому флаг «идёт синк» считаю счётчиком, а не булевым:
+    /// иначе индикатор гас, когда завершился первый пир из нескольких).</summary>
+    private int _syncDepth;
+
     private void NotifySync(bool started)
     {
-        SyncStarted?.Invoke(started);
-        if (!started) SyncFinished?.Invoke(false);
+        int depth = started
+            ? Interlocked.Increment(ref _syncDepth)
+            : Interlocked.Decrement(ref _syncDepth);
+
+        if (started && depth == 1) SyncStarted?.Invoke(true);
+        if (!started && depth <= 0)
+        {
+            _syncDepth = 0;
+            SyncStarted?.Invoke(false);
+            SyncFinished?.Invoke(false);
+        }
     }
 
     public void Dispose()
