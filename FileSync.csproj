@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>1.0.0</Version>
+    <AssemblyName>FileSync</AssemblyName>
+    <RootNamespace>FileSync</RootNamespace>
+    <!-- Нативный образ: WinForms не поддерживает full AOT, но single-file
+         + self-contained даёт компактный exe без установленного .NET. -->
+  </PropertyGroup>
+
+  <!-- Тесты живут в подпапке со своим csproj и не должны попадать
+       в компиляцию основного приложения. -->
+  <ItemGroup>
+    <Compile Remove="FileSync.Tests\**" />
+    <None Remove="FileSync.Tests\**" />
+  </ItemGroup>
+
+</Project>
