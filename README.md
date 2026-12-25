@@ -64,6 +64,17 @@ dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -p:SelfContained=
 
 Приложение занимает UDP 41230 и TCP 41231 — в тестах эти порты не используются.
 
+## Готовые сборки (GitHub Actions)
+
+`.github/workflows/release.yml` собирает приложение сам:
+
+- **пуш в `main`** — пре-релиз `latest`: он всегда один и перезаписывается,
+  внутри архив `FileSync-win-x64.zip`;
+- **тег `v*`** — полноценный релиз с чейнджлогом по коммитам.
+
+В CI exe собирается со сжатием (`EnableCompressionInSingleFile`): ≈52 МБ вместо
+≈116 МБ. Загрузки: <https://github.com/dima-umkk/filesync/releases/latest>.
+
 ## Настройки
 
 `%APPDATA%\FileSync\settings.json`:

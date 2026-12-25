@@ -119,6 +119,9 @@ dotnet publish -c Release -r win-x64 -p:PublishSingleFile=true -p:SelfContained=
 ```
 - Приложение занимает UDP 41230 и TCP 41231 — в тестах эти порты не использовать.
 - `FileSync.csproj` исключает `FileSync.Tests/**` из компиляции основного проекта.
+- CI: `.github/workflows/release.yml` — пуш в `main` собирает и перезаписывает пре-релиз
+  `latest` (архив `FileSync-win-x64.zip`), тег `v*` — полноценный релиз с чейнджлогом.
+  В CI publish идёт с `EnableCompressionInSingleFile=true` (≈52 МБ вместо ≈116 МБ).
 
 ## Грабли и мёртвые пути (выучено на этих граблях)
 - `BitConverter.TryWriteBytes(span, long)` в span короче 8 байт **молча** ничего не пишет
